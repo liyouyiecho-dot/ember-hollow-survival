@@ -1,551 +1,270 @@
-// Drawing only: world state + screen in, pixels out. A 1280x720
-// playfield scaled to the window. Top-down clearing whose grass, sky
-// marker and light all shift with the day/night cycle; a permanent
-// survival panel on the right carries health, hunger, inventory and
-// build costs.
-import { CAMPFIRE, CYCLE_LEN, DAY_LEN, DAYS_TO_WIN, FIELD, FONT, PALETTE, PLAYER, SHELTER } from './config.js';
+import { BUILDINGS, CLOCK, WOLVES, VIEW } from './rules.js';
+import { nearbyNode, score } from './simulation.js';
+import { drawBuilding, drawNode, drawSurvivor, drawWard, drawWolf, ellipse, paintLandscape, polygon, stroke } from './scenery.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-export const SCREEN_WIN = 'win';
+const INK = '#ecdec0';
+const DIM = '#a7b0a0';
+const GOLD = '#f0bf78';
+const EDGE = '#526358';
+const SANS = 'Segoe UI, sans-serif';
+const SERIF = 'Georgia, serif';
+const PANEL = '#172422';
 
-const PANEL_X = 1008;
-const PANEL_W = 248;
-
-function rr(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+function text(ctx, value, x, y, size, color = INK, { weight = 500, family = SANS, align = 'left' } = {}) {
+  ctx.font = `${weight} ${size}px ${family}`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(value, x, y);
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
+function spaced(ctx, value, x, y, color = DIM, size = 11, align = 'left') {
+  ctx.font = `700 ${size}px ${SANS}`;
+  const chars = [...value];
+  const widths = chars.map(char => ctx.measureText(char).width + 1.5);
+  if (align === 'center') x -= (widths.reduce((total, width) => total + width, 0) - 1.5) / 2;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  chars.forEach((char, index) => {
+    ctx.fillText(char, x, y);
+    x += widths[index];
+  });
+}
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    canvas.width = Math.round(window.innerWidth * ratio);
-    canvas.height = Math.round(window.innerHeight * ratio);
-    view.scale = Math.min(canvas.width / FIELD.width, canvas.height / FIELD.height);
-    view.x = (canvas.width - FIELD.width * view.scale) / 2;
-    view.y = (canvas.height - FIELD.height * view.scale) / 2;
+function bar(ctx, x, y, width, fraction, color) {
+  ctx.fillStyle = '#2b3934';
+  ctx.fillRect(x, y, width, 8);
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, width * Math.max(0, fraction), 8);
+  ctx.fillStyle = '#f5e2bf33';
+  ctx.fillRect(x, y, width * Math.max(0, fraction), 1);
+}
+
+function icon(ctx, name, x, y, scale = 1) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  if (name === 'wood') {
+    polygon(ctx, [[-10, 3], [2, -8], [9, -3], [-1, 8], [-8, 8]], '#b28b60');
+    ellipse(ctx, -5, 5, 5, 4, '#e1bd80');
+    stroke(ctx, [[-8, 5], [-5, 3], [-3, 5], [-5, 7]], '#8e6c48');
+    stroke(ctx, [[1, -6], [6, -3], [0, 3]], '#eed29a');
+  } else if (name === 'stone') {
+    polygon(ctx, [[-11, 5], [-9, -3], [-1, -8], [6, -6], [11, 3], [5, 7], [-5, 8]], '#748b86');
+    polygon(ctx, [[-9, -3], [-1, -8], [6, -6], [9, -1], [-1, 1]], '#b7bca7');
+  } else if (name === 'berries') {
+    polygon(ctx, [[0, -12], [7, -10], [5, -6], [0, -4], [-5, -8]], '#7c9a68');
+    ellipse(ctx, -5, 0, 5, 5, '#a75263');
+    ellipse(ctx, 4, 0, 5, 5, '#bf6670');
+    ellipse(ctx, 0, 5, 5, 5, '#dc827f');
+    ellipse(ctx, -1, 3, 1.3, 1.3, '#f5b295');
+  } else if (name === 'fire') {
+    polygon(ctx, [[-10, 7], [-12, 0], [-6, -9], [-3, -5], [2, -16], [7, -7], [7, -2], [11, -6],
+      [13, 3], [7, 9], [-3, 11]], '#d98451');
+    polygon(ctx, [[-5, 7], [-5, 1], [2, -6], [7, 4], [3, 9]], '#f4c57f');
+  } else if (name === 'shelter') {
+    polygon(ctx, [[-12, 7], [-1, -9], [8, 7]], '#d3b584');
+    polygon(ctx, [[-1, -9], [6, -9], [15, 4], [8, 7]], '#957e60');
+    polygon(ctx, [[-5, 7], [-1, -2], [3, 7]], '#39463d');
+  } else {
+    polygon(ctx, [[-10, -9], [-3, -5], [4, -5], [10, -9], [9, 1], [4, 8], [0, 10], [-4, 8], [-9, 1]], '#b4a18b');
+    stroke(ctx, [[-6, 0], [-3, 1]], '#322d2c', 1.6);
+    stroke(ctx, [[3, 1], [6, 0]], '#322d2c', 1.6);
+    ellipse(ctx, 0, 5, 2, 1.5, '#322d2c');
+  }
+  ctx.restore();
+}
+
+function meters(ctx, player) {
+  const x = 294;
+  for (const [index, label, value, color] of [[0, 'HEALTH', player.health, '#d68570'], [1, 'HUNGER', player.hunger, '#ddba76']]) {
+    const y = 42 + index * 30;
+    spaced(ctx, label, x, y, color);
+    bar(ctx, x + 79, y - 4, 138, value / 100, color);
+    text(ctx, `${Math.ceil(value)} / 100`, x + 276, y, 12, INK, { align: 'right', weight: 600 });
+  }
+}
+
+function drawHeader(ctx, run) {
+  ctx.fillStyle = PANEL;
+  ctx.fillRect(0, 0, VIEW.width, 105);
+  stroke(ctx, [[0, 104.5], [1280, 104.5]], '#899276');
+  polygon(ctx, [[47, 24], [66, 42], [66, 66], [47, 81], [28, 66], [28, 42]], '#2b3930');
+  stroke(ctx, [[47, 24], [66, 42], [66, 66], [47, 81], [28, 66], [28, 42], [47, 24]], '#a18256');
+  icon(ctx, 'fire', 47, 54, 0.9);
+  text(ctx, 'Ember Hollow', 78, 53, 24, INK, { family: SERIF, weight: 700 });
+  for (const x of [266.5, 597.5, 1000.5]) stroke(ctx, [[x, 22], [x, 84]], '#415349');
+  meters(ctx, run.player);
+
+  spaced(ctx, 'INVENTORY', 624, 30);
+  for (const [index, key] of ['wood', 'stone', 'berries'].entries()) {
+    const x = 624 + index * 120;
+    icon(ctx, key, x + 10, 62, 0.85);
+    text(ctx, String(run.bag[key]), x + 27, 59, 20, INK, { weight: 700 });
+    text(ctx, key, x + 27, 80, 12, DIM);
   }
 
-  const fonts = new Map();
-  function text(v, x, y, size, color, align, weight) {
-    const key = `${size}${weight || ''}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight || ''} ${size}px ${FONT}`);
-    context.font = fonts.get(key);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.textBaseline = 'alphabetic';
-    context.fillText(String(v), x, y);
-  }
+  const night = run.phase === 'night';
+  const color = night ? '#c2d8dc' : GOLD;
+  spaced(ctx, night ? 'NIGHT' : 'DAY', 1026, 29, color, 11);
+  text(ctx, `${run.day} / ${CLOCK.cycles}`, 1026, 57, 25, INK, { family: SERIF });
+  const left = Math.ceil(Math.max(0, CLOCK[run.phase] - run.phaseTime));
+  text(ctx, `0:${String(left).padStart(2, '0')}`, 1251, 57, 27, color, { align: 'right', weight: 600 });
+  bar(ctx, 1026, 78, 225, left / CLOCK[run.phase], color);
+}
 
-  function bar(x, y, w, h, frac, good, bad) {
-    context.fillStyle = 'rgba(0,0,0,0.45)';
-    rr(context, x, y, w, h, 4);
-    context.fill();
-    context.fillStyle = frac > 0.35 ? good : bad;
-    rr(context, x, y, Math.max(0, w * frac), h, 4);
-    context.fill();
+function drawFooter(ctx, run, muted) {
+  ctx.fillStyle = PANEL;
+  ctx.fillRect(0, 640, 1280, 80);
+  stroke(ctx, [[0, 640.5], [1280, 640.5]], '#8c957d');
+  stroke(ctx, [[0, 689.5], [1280, 689.5]], '#414e45');
+  spaced(ctx, 'GATHERED', 28, 657);
+  text(ctx, `${run.gathered.wood} wood    ${run.gathered.stone} stone    ${run.gathered.berries} berries`, 28, 676, 14);
+  stroke(ctx, [[338.5, 650], [338.5, 683]], '#45564c');
+  spaced(ctx, 'CAMP', 363, 657);
+  let x = 363;
+  for (const [kind, building] of Object.entries(BUILDINGS)) {
+    const built = Boolean(run.camp[kind]);
+    icon(ctx, kind, x + 9, 676, 0.62);
+    const status = built ? 'built' : `${building.wood} wood + ${building.stone} stone`;
+    text(ctx, `${building.name}  /  ${status}`, x + 24, 676, 13, built ? '#ddce9e' : DIM);
+    x += 228;
   }
+  stroke(ctx, [[856.5, 650], [856.5, 683]], '#45564c');
+  spaced(ctx, 'WOLF THREAT', 881, 657);
+  const wolves = run.wolves.length;
+  const alphas = run.wolves.filter(wolf => wolf.kind === 'alpha').length;
+  const level = wolves === 0 ? 'CLEAR' : alphas ? 'SEVERE' : wolves > 1 ? 'HIGH' : 'LOW';
+  const color = wolves === 0 ? '#a9c29c' : alphas ? '#f49a82' : GOLD;
+  icon(ctx, 'wolf', 888, 676, 0.61);
+  text(ctx, `${wolves} ${wolves === 1 ? 'wolf' : 'wolves'}${alphas ? `  /  ${alphas} ${alphas === 1 ? 'alpha' : 'alphas'}` : ''}`, 902, 676, 14);
+  ctx.fillStyle = `${color}29`;
+  ctx.fillRect(1160, 652, 92, 27);
+  spaced(ctx, level, 1206, 665, color, 11, 'center');
 
-  // 0 = high noon, 1 = deep night. Drives the darkness overlay that
-  // settles over the clearing after dusk.
-  function darkness(state) {
-    if (!state.isNight) {
-      const p = state.cyclePos / DAY_LEN; // 0 dawn -> 1 dusk
-      return 0.08 + 0.10 * Math.abs(p - 0.5) * 2 * 0.4;
-    }
-    const p = (state.cyclePos - DAY_LEN) / (CYCLE_LEN - DAY_LEN);
-    return 0.42 + 0.18 * Math.sin(p * Math.PI);
+  const bindings = [['WASD / ARROWS', 'Move'], ['E / CLICK', 'Gather'], ['B', 'Build'], ['SPACE', 'Axe'], ['Q', 'Eat berries'], ['P', 'Pause'], ['M', muted ? 'Unmute' : 'Mute']];
+  let cursor = 28;
+  for (const [key, verb] of bindings) {
+    ctx.font = `700 10px ${SANS}`;
+    const width = Math.ceil(ctx.measureText(key).width) + 14;
+    ctx.fillStyle = '#293a32';
+    ctx.fillRect(cursor, 698, width, 15);
+    text(ctx, key, cursor + 7, 705, 10, GOLD, { weight: 700 });
+    text(ctx, verb, cursor + width + 7, 705, 12, DIM);
+    cursor += width + ctx.measureText(verb).width + 29;
   }
+}
 
-  function drawGround(state, t) {
-    const g = context.createLinearGradient(0, 0, 0, FIELD.height);
-    if (state.isNight) {
-      g.addColorStop(0, PALETTE.grassNight);
-      g.addColorStop(1, PALETTE.grassNight2);
-    } else {
-      g.addColorStop(0, PALETTE.grassDay);
-      g.addColorStop(1, PALETTE.grassDay2);
-    }
-    context.fillStyle = g;
-    context.fillRect(0, 0, 1008, FIELD.height);
-    // Grass tufts and dirt patches, deterministic by position.
-    for (let i = 0; i < 90; i += 1) {
-      const x = (i * 137) % 980 + 14;
-      const y = 60 + ((i * 211) % 640);
-      context.strokeStyle = state.isNight ? 'rgba(255,255,255,0.06)' : 'rgba(0,60,0,0.14)';
-      context.lineWidth = 2;
-      context.beginPath();
-      context.moveTo(x, y);
-      context.lineTo(x + 3, y - 7);
-      context.moveTo(x + 6, y);
-      context.lineTo(x + 8, y - 6);
-      context.stroke();
-    }
-    for (const [x, y, r] of [[180, 180, 46], [760, 560, 58], [420, 620, 40], [880, 200, 34]]) {
-      context.fillStyle = state.isNight ? 'rgba(0,0,0,0.12)' : 'rgba(138,107,69,0.35)';
-      context.beginPath();
-      context.ellipse(x, y, r, r * 0.6, 0, 0, Math.PI * 2);
-      context.fill();
-    }
-    // Stars at night, plus drifting fireflies.
-    if (state.isNight) {
-      context.fillStyle = PALETTE.star;
-      for (let i = 0; i < 46; i += 1) {
-        const x = (i * 173) % 980 + 10;
-        const y = 60 + ((i * 97) % 300);
-        context.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(t * 0.8 + i));
-        context.fillRect(x, y, 2.5, 2.5);
-      }
-      context.globalAlpha = 1;
-      context.fillStyle = 'rgba(220,255,150,0.8)';
-      for (let i = 0; i < 8; i += 1) {
-        const x = 120 + ((i * 211 + t * 14) % 820);
-        const y = 200 + 260 * Math.abs(Math.sin(i * 1.7 + t * 0.3));
-        context.beginPath();
-        context.arc(x, y, 2.5, 0, Math.PI * 2);
-        context.fill();
-      }
-    }
+function drawLabel(ctx, title, x, y, color = INK) {
+  ctx.font = `600 12px ${SANS}`;
+  const width = ctx.measureText(title).width + 24;
+  ctx.fillStyle = '#182521e7';
+  ctx.fillRect(x - width / 2, y - 10, width, 20);
+  text(ctx, title, x, y, 12, color, { align: 'center', weight: 600 });
+}
+
+function world(ctx, run, landscape, showTarget) {
+  const night = run.phase === 'night';
+  ctx.drawImage(landscape, 0, 0);
+  const shade = ctx.createLinearGradient(0, 554, 0, 642);
+  shade.addColorStop(0, '#13291c00');
+  shade.addColorStop(1, '#14221daa');
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 554, 1280, 88);
+  const target = showTarget ? nearbyNode(run) : null;
+  const props = run.nodes.map(node => ({ y: node.y, draw: () => drawNode(ctx, node, night, node === target) }));
+  for (const [kind, place] of Object.entries(run.camp)) {
+    if (!place) continue;
+    drawWard(ctx, kind, place, night);
+    props.push({ y: place.y, draw: () => drawBuilding(ctx, kind, place, night, run.time) });
   }
-
-  function drawSunMoon(state) {
-    // The sky marker: a big sun by day, a cratered moon by night,
-    // riding an arc across the top of the clearing so the time of day
-    // is obvious at a glance.
-    const frac = state.isNight
-      ? (state.cyclePos - DAY_LEN) / (CYCLE_LEN - DAY_LEN)
-      : state.cyclePos / DAY_LEN;
-    const x = 90 + frac * 820;
-    const y = 108 - Math.sin(frac * Math.PI) * 52;
-    if (state.isNight) {
-      context.fillStyle = 'rgba(232,236,245,0.25)';
-      context.beginPath(); context.arc(x, y, 30, 0, Math.PI * 2); context.fill();
-      context.fillStyle = PALETTE.moon;
-      context.beginPath(); context.arc(x, y, 22, 0, Math.PI * 2); context.fill();
-      context.fillStyle = '#c3c9d8';
-      context.beginPath(); context.arc(x - 7, y - 4, 5, 0, Math.PI * 2); context.fill();
-      context.beginPath(); context.arc(x + 8, y + 6, 4, 0, Math.PI * 2); context.fill();
-      context.beginPath(); context.arc(x + 4, y - 9, 3, 0, Math.PI * 2); context.fill();
-    } else {
-      context.fillStyle = 'rgba(255,217,77,0.35)';
-      context.beginPath(); context.arc(x, y, 34, 0, Math.PI * 2); context.fill();
-      context.fillStyle = PALETTE.sun;
-      context.beginPath(); context.arc(x, y, 23, 0, Math.PI * 2); context.fill();
-      context.strokeStyle = PALETTE.sun;
-      context.lineWidth = 3;
-      for (let i = 0; i < 8; i += 1) {
-        const a = (i * Math.PI) / 4;
-        context.beginPath();
-        context.moveTo(x + Math.cos(a) * 28, y + Math.sin(a) * 28);
-        context.lineTo(x + Math.cos(a) * 38, y + Math.sin(a) * 38);
-        context.stroke();
-      }
-    }
+  for (const wolf of run.wolves) {
+    props.push({ y: wolf.y, draw: () => {
+      drawWolf(ctx, wolf, run.time, night);
+      if (wolf.kind === 'alpha') drawLabel(ctx, 'Alpha', wolf.x, wolf.y - 60, '#ffc0a1');
+      if (wolf.health < WOLVES[wolf.kind].health) bar(ctx, wolf.x - 18, wolf.y - (wolf.kind === 'alpha' ? 46 : 48),
+        36, wolf.health / WOLVES[wolf.kind].health, '#db856d');
+    } });
   }
+  props.push({ y: run.player.y, draw: () => drawSurvivor(ctx, run.player, run.time) });
+  props.sort((first, second) => first.y - second.y).forEach(prop => prop.draw());
 
-  function drawNode(n, t) {
-    if (n.hits <= 0) {
-      // Stump / rubble while it regrows.
-      context.fillStyle = '#5a4632';
-      context.beginPath(); context.arc(n.x, n.y, 10, 0, Math.PI * 2); context.fill();
-      context.fillStyle = PALETTE.muted;
-      context.font = `11px ${FONT}`;
-      context.textAlign = 'center';
-      const label = 'regrowing…';
-      const labelW = context.measureText(label).width + 12;
-      context.fillStyle = 'rgba(14,26,18,0.75)';
-      rr(context, n.x - labelW / 2, n.y + 13, labelW, 16, 8);
-      context.fill();
-      context.fillStyle = PALETTE.muted;
-      context.fillText(label, n.x, n.y + 25);
-      return;
-    }
-    const sway = Math.sin(n.sway + t * 0.5) * 2;
-    if (n.kind === 'tree') {
-      context.fillStyle = PALETTE.trunk;
-      context.fillRect(n.x - 5, n.y - 6, 10, 22);
-      context.fillStyle = PALETTE.leaf;
-      context.beginPath(); context.arc(n.x + sway, n.y - 22, 24, 0, Math.PI * 2); context.fill();
-      context.fillStyle = PALETTE.leafLight;
-      context.beginPath(); context.arc(n.x + sway - 8, n.y - 30, 15, 0, Math.PI * 2); context.fill();
-      context.beginPath(); context.arc(n.x + sway + 10, n.y - 28, 12, 0, Math.PI * 2); context.fill();
-    } else if (n.kind === 'rock') {
-      context.fillStyle = PALETTE.rockDark;
-      context.beginPath();
-      context.moveTo(n.x - 22, n.y + 10);
-      context.lineTo(n.x - 12, n.y - 16);
-      context.lineTo(n.x + 8, n.y - 20);
-      context.lineTo(n.x + 22, n.y + 10);
-      context.closePath(); context.fill();
-      context.fillStyle = PALETTE.rock;
-      context.beginPath();
-      context.moveTo(n.x - 14, n.y + 8);
-      context.lineTo(n.x - 8, n.y - 10);
-      context.lineTo(n.x + 6, n.y - 12);
-      context.lineTo(n.x + 14, n.y + 8);
-      context.closePath(); context.fill();
-    } else {
-      context.fillStyle = PALETTE.berryBush;
-      context.beginPath(); context.arc(n.x, n.y - 4, 20, 0, Math.PI * 2); context.fill();
-      context.beginPath(); context.arc(n.x - 12, n.y + 4, 13, 0, Math.PI * 2); context.fill();
-      context.beginPath(); context.arc(n.x + 12, n.y + 4, 13, 0, Math.PI * 2); context.fill();
-      context.fillStyle = PALETTE.berry;
-      for (const [dx, dy] of [[-8, -8], [6, -12], [12, 2], [-2, 4], [0, -16]]) {
-        context.beginPath(); context.arc(n.x + dx, n.y + dy, 4, 0, Math.PI * 2); context.fill();
-      }
-    }
-    // Remaining hits as small pips under the node.
-    for (let i = 0; i < n.maxHits; i += 1) {
-      context.fillStyle = i < n.hits ? '#f5ecd7' : 'rgba(245,236,215,0.25)';
-      context.beginPath(); context.arc(n.x - 12 + i * 12, n.y + 22, 3.5, 0, Math.PI * 2); context.fill();
-    }
+  for (const [kind, place] of Object.entries(run.camp)) {
+    if (place) drawLabel(ctx, BUILDINGS[kind].name, place.x, Math.min(628, place.y + 23), '#f3d29b');
   }
-
-  function drawCampfire(f, t) {
-    const flick = Math.sin(t * 9) * 3 + Math.sin(t * 13.7) * 2;
-    // Warm light pool on the ground.
-    const glow = context.createRadialGradient(f.x, f.y, 8, f.x, f.y, 150);
-    glow.addColorStop(0, PALETTE.fireGlow);
-    glow.addColorStop(1, 'rgba(255,140,46,0)');
-    context.fillStyle = glow;
-    context.beginPath(); context.arc(f.x, f.y, 150, 0, Math.PI * 2); context.fill();
-    // Stone ring.
-    context.fillStyle = PALETTE.rock;
-    for (let i = 0; i < 7; i += 1) {
-      const a = (i / 7) * Math.PI * 2;
-      context.beginPath(); context.arc(f.x + Math.cos(a) * 20, f.y + Math.sin(a) * 13, 5.5, 0, Math.PI * 2); context.fill();
-    }
-    // Crossed logs.
-    context.strokeStyle = PALETTE.trunk;
-    context.lineWidth = 5;
-    context.beginPath(); context.moveTo(f.x - 12, f.y + 6); context.lineTo(f.x + 12, f.y - 4); context.stroke();
-    context.beginPath(); context.moveTo(f.x + 12, f.y + 6); context.lineTo(f.x - 12, f.y - 4); context.stroke();
-    // Flame, outer then core.
-    context.fillStyle = PALETTE.fire;
-    context.beginPath();
-    context.moveTo(f.x, f.y - 26 - flick);
-    context.quadraticCurveTo(f.x + 13, f.y - 6, f.x, f.y + 4);
-    context.quadraticCurveTo(f.x - 13, f.y - 6, f.x, f.y - 26 - flick);
-    context.fill();
-    context.fillStyle = PALETTE.fireCore;
-    context.beginPath();
-    context.moveTo(f.x, f.y - 16 - flick * 0.6);
-    context.quadraticCurveTo(f.x + 7, f.y - 2, f.x, f.y + 4);
-    context.quadraticCurveTo(f.x - 7, f.y - 2, f.x, f.y - 16 - flick * 0.6);
-    context.fill();
-    text('🔥 CAMPFIRE', f.x, f.y + 34, 12, '#ffd94d', 'center', 'bold');
+  if (target && !run.effects.length) {
+    const title = { wood: 'Chop tree', stone: 'Mine stone', berries: 'Pick berries' }[target.kind];
+    drawLabel(ctx, `E  /  ${title}`, target.x, Math.min(628, target.y + 24));
   }
-
-  function drawShelter(s) {
-    context.fillStyle = 'rgba(0,0,0,0.25)';
-    context.beginPath(); context.ellipse(s.x, s.y + 22, 46, 10, 0, 0, Math.PI * 2); context.fill();
-    context.fillStyle = PALETTE.shelterWood;
-    context.fillRect(s.x - 34, s.y - 8, 68, 30);
-    context.fillStyle = PALETTE.shelterDark;
-    context.fillRect(s.x - 8, s.y + 2, 16, 20);
-    context.fillStyle = PALETTE.shelterRoof;
-    context.beginPath();
-    context.moveTo(s.x - 42, s.y - 6);
-    context.lineTo(s.x, s.y - 34);
-    context.lineTo(s.x + 42, s.y - 6);
-    context.closePath(); context.fill();
-    context.strokeStyle = 'rgba(0,0,0,0.3)';
-    context.lineWidth = 2;
-    for (let i = -2; i <= 2; i += 1) {
-      context.beginPath();
-      context.moveTo(s.x + i * 14, s.y - 8);
-      context.lineTo(s.x + i * 14, s.y + 20);
-      context.stroke();
-    }
-    text('🏠 SHELTER', s.x, s.y + 40, 12, '#f5ecd7', 'center', 'bold');
+  for (const effect of run.effects) {
+    ctx.globalAlpha = Math.min(1, effect.time * 3);
+    drawLabel(ctx, effect.text, effect.x, effect.y - (0.8 - effect.time) * 28, '#ffe4a5');
   }
-
-  function drawPlayer(state, t) {
-    const p = state.player;
-    const bob = Math.sin(p.bob) * (p.moving ? 2 : 1);
-    if (p.invuln > 0 && Math.floor(p.invuln * 10) % 2 === 0) return; // blink while hurt
-    context.save();
-    context.translate(p.x, p.y + bob);
-    context.fillStyle = 'rgba(0,0,0,0.3)';
-    context.beginPath(); context.ellipse(0, 16, 18, 6, 0, 0, Math.PI * 2); context.fill();
-    // Cloak body.
-    context.fillStyle = PALETTE.playerCloth;
-    context.beginPath();
-    context.moveTo(-13, 14);
-    context.quadraticCurveTo(-15, -6, 0, -10);
-    context.quadraticCurveTo(15, -6, 13, 14);
-    context.closePath(); context.fill();
-    // Hood + face.
-    context.fillStyle = PALETTE.playerHood;
-    context.beginPath(); context.arc(0, -14, 11, 0, Math.PI * 2); context.fill();
-    context.fillStyle = PALETTE.playerSkin;
-    context.beginPath(); context.arc(p.facing * 3, -13, 7, 0, Math.PI * 2); context.fill();
-    // Axe in hand when swinging, held ready otherwise.
-    const ang = p.swingTimer > 0 ? p.swingAngle : (p.facing > 0 ? 0.4 : Math.PI - 0.4);
-    context.save();
-    context.translate(Math.cos(ang) * 14, Math.sin(ang) * 8);
-    context.rotate(ang + (p.swingTimer > 0 ? -0.9 : 0));
-    context.fillStyle = '#8a5a2e';
-    context.fillRect(-2, -4, 4, 20);
-    context.fillStyle = '#b9c4c9';
-    context.beginPath(); context.arc(0, -6, 7, Math.PI, 0); context.fill();
-    context.restore();
-    context.restore();
-    // Swing arc flash.
-    if (p.swingTimer > 0) {
-      context.strokeStyle = 'rgba(255,255,255,0.7)';
-      context.lineWidth = 3;
-      context.beginPath();
-      context.arc(p.x, p.y, 44, p.swingAngle - 0.9, p.swingAngle + 0.9);
-      context.stroke();
-    }
+  ctx.globalAlpha = 1;
+  if (run.noteTime > 0 && showTarget) {
+    ctx.globalAlpha = Math.min(1, run.noteTime * 3);
+    drawLabel(ctx, run.note, 640, 615, '#f3dfb1');
+    ctx.globalAlpha = 1;
   }
+}
 
-  function drawWolf(w, t) {
-    const bob = Math.sin(w.bob) * 2;
-    const s = w.alpha ? 1.28 : 1;
-    context.save();
-    context.translate(w.x, w.y + bob);
-    context.scale(s, s);
-    context.fillStyle = 'rgba(0,0,0,0.3)';
-    context.beginPath(); context.ellipse(0, 12, 20, 6, 0, 0, Math.PI * 2); context.fill();
-    const dir = w.x < 480 ? 1 : -1;
-    context.scale(dir, 1);
-    // Tail, body, head, ears, snout.
-    context.fillStyle = PALETTE.wolfDark;
-    context.beginPath();
-    context.moveTo(-18, -2);
-    context.quadraticCurveTo(-32, -10, -28, 2);
-    context.quadraticCurveTo(-20, 4, -16, 2);
-    context.closePath(); context.fill();
-    context.fillStyle = PALETTE.wolf;
-    context.beginPath(); context.ellipse(0, 0, 22, 11, 0, 0, Math.PI * 2); context.fill();
-    context.beginPath(); context.arc(18, -6, 10, 0, Math.PI * 2); context.fill();
-    context.beginPath();
-    context.moveTo(12, -14); context.lineTo(15, -24); context.lineTo(20, -14);
-    context.closePath(); context.fill();
-    context.beginPath();
-    context.moveTo(20, -14); context.lineTo(24, -23); context.lineTo(27, -13);
-    context.closePath(); context.fill();
-    context.fillStyle = PALETTE.wolfDark;
-    context.beginPath(); context.ellipse(27, -3, 6, 4, 0, 0, Math.PI * 2); context.fill();
-    context.fillStyle = PALETTE.wolfEye;
-    context.beginPath(); context.arc(20, -8, 2.6, 0, Math.PI * 2); context.fill();
-    // Legs.
-    context.fillStyle = PALETTE.wolfDark;
-    context.fillRect(-14, 6, 5, 8);
-    context.fillRect(-4, 6, 5, 8);
-    context.fillRect(6, 6, 5, 8);
-    context.fillRect(14, 6, 5, 8);
-    context.restore();
-    if (w.health < w.maxHealth) {
-      bar(w.x - 20, w.y - 34, 40, 6, w.health / w.maxHealth, '#e5534b', '#e5534b');
-    }
-    text(w.alpha ? '🐺 ALPHA WOLF' : '🐺 WOLF', w.x, w.y - 42, 11, w.alpha ? '#ff5a4a' : '#ff8a7a', 'center', 'bold');
+export const BUTTON = { x: 523, y: 367, width: 234, height: 47 };
+
+function drawOverlay(ctx, run, mode, best, hovered) {
+  const x = 373;
+  const y = 167;
+  const width = 534;
+  const height = 281;
+  const center = 640;
+  ctx.fillStyle = '#0d191e40';
+  ctx.fillRect(x - 7, y + 7, width + 14, height + 4);
+  ctx.fillStyle = '#162423f8';
+  ctx.fillRect(x, y, width, height);
+  ctx.strokeStyle = '#ab9365';
+  ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
+  ctx.strokeStyle = '#526052';
+  ctx.strokeRect(x + 7.5, y + 7.5, width - 15, height - 15);
+  for (const corner of [x + 15, x + width - 15]) {
+    polygon(ctx, [[corner, y + 11], [corner + 5, y + 16], [corner, y + 21], [corner - 5, y + 16]], '#ab9365');
   }
+  icon(ctx, 'fire', center, y + 39, 0.86);
+  stroke(ctx, [[center - 68, y + 40], [center - 24, y + 40]], '#aa885860');
+  stroke(ctx, [[center + 24, y + 40], [center + 68, y + 40]], '#aa885860');
 
-  function drawPanel(state) {
-    const p = state.player;
-    context.fillStyle = PALETTE.panel;
-    rr(context, PANEL_X, 36, PANEL_W, 560, 12);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 2;
-    rr(context, PANEL_X, 36, PANEL_W, 560, 12);
-    context.stroke();
-    text('🔥 EMBER HOLLOW', PANEL_X + 16, 66, 19, PALETTE.gold, 'left', 'bold');
-    text(`Survive ${DAYS_TO_WIN} nights — build & endure`, PANEL_X + 16, 88, 12, PALETTE.muted, 'left');
-    text('HEALTH', PANEL_X + 16, 116, 14, PALETTE.text, 'left', 'bold');
-    bar(PANEL_X + 90, 102, 118, 14, p.health / PLAYER.maxHealth, PALETTE.hpGood, PALETTE.hpBad);
-    text(`${Math.ceil(p.health)}`, PANEL_X + 232, 116, 14, PALETTE.text, 'right');
-    text('HUNGER', PANEL_X + 16, 142, 14, PALETTE.text, 'left', 'bold');
-    bar(PANEL_X + 90, 128, 118, 14, p.hunger / PLAYER.maxHunger, PALETTE.hungerGood, PALETTE.hungerBad);
-    text(`${Math.ceil(p.hunger)}`, PANEL_X + 232, 142, 14, PALETTE.text, 'right');
-    text('— INVENTORY —', PANEL_X + 16, 172, 13, PALETTE.muted, 'left', 'bold');
-    text(`🪵 Wood   ${p.wood}`, PANEL_X + 16, 196, 16, PALETTE.text, 'left');
-    text(`🪨 Stone  ${p.stone}`, PANEL_X + 16, 220, 16, PALETTE.text, 'left');
-    text(`🫐 Berries ${p.food}  (Q to eat)`, PANEL_X + 16, 244, 16, PALETTE.text, 'left');
-    text('— CAMP —', PANEL_X + 16, 274, 13, PALETTE.muted, 'left', 'bold');
-    text(
-      `${state.campfires.length ? '✅' : '⬜'} Campfire  ${CAMPFIRE.wood}🪵+${CAMPFIRE.stone}🪨`,
-      PANEL_X + 16, 298, 15, state.campfires.length ? '#8fd07a' : PALETTE.text, 'left',
-    );
-    text(
-      `${state.shelters.length ? '✅' : '⬜'} Shelter    ${SHELTER.wood}🪵+${SHELTER.stone}🪨`,
-      PANEL_X + 16, 322, 15, state.shelters.length ? '#8fd07a' : PALETTE.text, 'left',
-    );
-    text(`Wolves slain  ${state.slain}`, PANEL_X + 16, 352, 14, PALETTE.muted, 'left');
-    text(`Gathered  ${state.gathered}`, PANEL_X + 16, 374, 14, PALETTE.muted, 'left');
-    text(`Score  ${state.score}`, PANEL_X + 16, 398, 15, PALETTE.gold, 'left', 'bold');
-    text('— HOW TO PLAY —', PANEL_X + 16, 428, 13, PALETTE.muted, 'left', 'bold');
-    const lines = [
-      'WASD / arrows — move',
-      'E or click — gather',
-      'B — build camp / shelter',
-      'Space — swing axe',
-      'Q — eat berries',
-      'P pause · M mute',
-    ];
-    lines.forEach((line, i) => text(line, PANEL_X + 16, 450 + i * 20, 13, PALETTE.text, 'left'));
-    text(
-      state.isNight ? '🌙 Night — wolves hunt!' : '☀️ Day — gather & build',
-      PANEL_X + 16, 580, 14, state.isNight ? '#ff8a7a' : '#ffd94d', 'left', 'bold',
-    );
-  }
+  const screens = {
+    title: ['Ember Hollow', 'Build a campfire and shelter.', 'Survive three days and three nights.', 'Enter the hollow'],
+    paused: ['Paused', 'The run will resume where you left it.', '', 'Resume'],
+    won: ['Dawn at last', 'You survived all three nights.', `Score ${score(run)}   /   Wolves driven off ${run.kills}`, 'Play again'],
+    lost: ['The hollow fell', 'You ran out of health.', `Score ${score(run)}   /   Wolves driven off ${run.kills}`, 'Try again'],
+    incomplete: ['Camp unfinished', 'Build both structures before the last dawn.', `Score ${score(run)}   /   Wolves driven off ${run.kills}`, 'Try again'],
+  };
+  const [heading, first, second, button] = screens[mode];
+  text(ctx, heading, center, 263, mode === 'title' ? 53 : 45, INK, { align: 'center', family: SERIF, weight: 700 });
+  text(ctx, first, center, 312, 15, '#d1d9c7', { align: 'center' });
+  if (second) text(ctx, second, center, 333, 15, DIM, { align: 'center' });
+  ctx.fillStyle = hovered ? '#f7cf92' : '#e9b773';
+  ctx.fillRect(BUTTON.x, BUTTON.y, BUTTON.width, BUTTON.height);
+  ctx.strokeStyle = '#fce4a3';
+  ctx.strokeRect(BUTTON.x + 3.5, BUTTON.y + 3.5, BUTTON.width - 7, BUTTON.height - 7);
+  text(ctx, button, center - 12, 390, 15, '#241f1a', { align: 'center', weight: 700 });
+  text(ctx, 'ENTER', 735, 390, 10, '#634e36', { align: 'right', weight: 800 });
+  if (mode !== 'paused') spaced(ctx, `BEST ${best}`, center, 430, GOLD, 10, 'center');
+}
 
-  function drawHud(state) {
-    const p = state.player;
-    context.fillStyle = 'rgba(14,26,18,0.78)';
-    context.fillRect(0, 0, 1008, 44);
-    // Day / night clock: sun-or-moon icon, day number, progress bar.
-    const label = state.isNight ? '🌙 NIGHT' : '☀️ DAY';
-    text(`${label} ${state.day} / ${DAYS_TO_WIN}`, 20, 29, 20, state.isNight ? '#cdd6ff' : '#ffd94d', 'left', 'bold');
-    const frac = state.isNight
-      ? (state.cyclePos - DAY_LEN) / (CYCLE_LEN - DAY_LEN)
-      : state.cyclePos / DAY_LEN;
-    context.fillStyle = 'rgba(255,255,255,0.2)';
-    rr(context, 210, 14, 150, 12, 6);
-    context.fill();
-    context.fillStyle = state.isNight ? '#8fa3e8' : '#ffd94d';
-    rr(context, 210, 14, Math.max(6, 150 * frac), 12, 6);
-    context.fill();
-    text(`❤️ ${Math.ceil(p.health)}`, 400, 29, 18, '#ff8a7a', 'left', 'bold');
-    text(`🍖 ${Math.ceil(p.hunger)}`, 520, 29, 18, '#f5a623', 'left', 'bold');
-    text(`🪵${p.wood}  🪨${p.stone}  🫐${p.food}`, 640, 29, 18, PALETTE.text, 'left', 'bold');
-    text(`🐺 ${state.wolves.length}  ·  Score ${state.score}`, 820, 29, 16, PALETTE.muted, 'left');
-    if (state.message && state.messageTimer > 0) {
-      context.fillStyle = 'rgba(14,26,18,0.8)';
-      rr(context, 254, 52, 500, 30, 8);
-      context.fill();
-      text(state.message, 504, 73, 16, PALETTE.gold, 'center', 'bold');
+export function makeRenderer(canvas) {
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let seed;
+  let landscapes;
+  return (run, mode, { best = 0, muted = false, hovered = false } = {}) => {
+    if (seed !== run.seed) {
+      seed = run.seed;
+      landscapes = {};
     }
-  }
-
-  function drawWorld(state, t) {
-    drawGround(state, t);
-    drawSunMoon(state);
-    const nodes = [...state.trees, ...state.rocks, ...state.bushes].sort((a, b) => a.y - b.y);
-    for (const n of nodes) drawNode(n, t);
-    for (const s of state.shelters) drawShelter(s);
-    for (const f of state.campfires) drawCampfire(f, t);
-    const foes = [...state.wolves].sort((a, b) => a.y - b.y);
-    for (const w of foes) drawWolf(w, t);
-    drawPlayer(state, t);
-    for (const pt of state.parts) {
-      context.globalAlpha = Math.max(0, pt.life / pt.max);
-      context.fillStyle = pt.color;
-      context.beginPath();
-      context.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.globalAlpha = 1;
-    context.font = `bold 13px ${FONT}`;
-    context.textAlign = 'left';
-    for (const f of state.floaters) {
-      context.globalAlpha = Math.max(0, f.life / f.max);
-      context.fillStyle = f.color;
-      context.fillText(f.text, f.x, f.y);
-    }
-    context.globalAlpha = 1;
-    // Night darkness settles over everything except the firelight.
-    const d = darkness(state);
-    if (d > 0.05) {
-      context.fillStyle = `rgba(8,12,40,${d})`;
-      context.fillRect(0, 0, 1008, FIELD.height);
-      for (const f of state.campfires) {
-        const glow = context.createRadialGradient(f.x, f.y, 10, f.x, f.y, 150);
-        glow.addColorStop(0, 'rgba(255,180,80,0.30)');
-        glow.addColorStop(1, 'rgba(255,180,80,0)');
-        context.fillStyle = glow;
-        context.beginPath(); context.arc(f.x, f.y, 150, 0, Math.PI * 2); context.fill();
-      }
-    }
-  }
-
-  function drawCenterPanel(title, lines, prompt, dim, topY) {
-    context.fillStyle = `rgba(10,18,12,${dim})`;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    const w = 640;
-    const h = 150 + lines.length * 34;
-    const x = (FIELD.width - w) / 2;
-    const y = topY !== undefined ? topY : (FIELD.height - h) / 2;
-    context.fillStyle = PALETTE.panel;
-    rr(context, x, y, w, h, 14);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 2;
-    rr(context, x, y, w, h, 14);
-    context.stroke();
-    text(title, FIELD.width / 2, y + 64, 40, PALETTE.text, 'center', 'bold');
-    lines.forEach((line, i) => text(line, FIELD.width / 2, y + 108 + i * 34, 19, PALETTE.muted, 'center'));
-    text(prompt, FIELD.width / 2, y + h - 30, 20, PALETTE.gold, 'center');
-  }
-
-  function draw(state, screen, best, t) {
-    const time = t ?? state.time;
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawWorld(state, time);
-    drawPanel(state);
-    if (screen === SCREEN_TITLE) {
-      drawCenterPanel(
-        '🔥 EMBER HOLLOW',
-        [
-          'A clearing, three nights, and the wolves beyond the trees.',
-          'Gather wood, stone and berries. Build a campfire and a shelter.',
-          'Survive 3 day/night cycles — hunger and wolves will stop you.',
-          `Best score ${best}`,
-        ],
-        'Press Space or click to begin',
-        0.32,
-        52,
-      );
-      return;
-    }
-    drawHud(state);
-    if (screen === SCREEN_PAUSED) {
-      drawCenterPanel('Paused', ['The hollow waits — the fire does not go out.'], 'Press P to resume', 0.55);
-    } else if (screen === SCREEN_OVER) {
-      drawCenterPanel(
-        '💀  THE HOLLOW CLAIMS YOU',
-        [
-          state.overReason || 'Your light goes out.',
-          `Day ${state.day} · Score ${state.score} · Wolves slain ${state.slain}`,
-          `Best ${best}`,
-        ],
-        'Press Space or click to try again',
-        0.55,
-        52,
-      );
-    } else if (screen === SCREEN_WIN) {
-      drawCenterPanel(
-        '🌅  YOU SURVIVED!',
-        [
-          'Three nights endured — the campfire still burns at dawn.',
-          `Score ${state.score} · Wolves slain ${state.slain} · Gathered ${state.gathered}`,
-          `Best ${best}`,
-        ],
-        'Press Space or click to play again',
-        0.55,
-        52,
-      );
-    }
-  }
-
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw };
+    landscapes[run.phase] ??= paintLandscape(run.phase === 'night', seed);
+    world(ctx, run, landscapes[run.phase], mode === 'active');
+    drawHeader(ctx, run);
+    drawFooter(ctx, run, muted);
+    if (mode !== 'active') drawOverlay(ctx, run, mode, best, hovered);
+  };
 }

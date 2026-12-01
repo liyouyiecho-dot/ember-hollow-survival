@@ -1,74 +1,67 @@
-// A tiny static server for game/ (Node 22, standard library only),
-// so an entry can be played locally without a build step:
-// `node serve.ts` serves game/ on http://localhost:8080. It sends the
-// MIME types a browser game needs, refuses any path outside game/,
-// and otherwise does nothing clever: this is a development
-// convenience, not a web server for the internet.
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, normalize, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { parseArgs } from 'node:util';
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const args = process.argv.slice(2);
-const portIndex = args.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
-
-const MIME: Record<string, string> = {
+const { values } = parseArgs({ options: { port: { type: 'string', default: '8080' } } });
+const port = Number(values.port);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('The port must be an integer from 1 to 65535.');
+const directory = await realpath(import.meta.dirname);
+const host = '127.0.0.1';
+const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
   '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
-  '.bin': 'application/octet-stream',
-  '.wasm': 'application/wasm',
-  '.wav': 'audio/wav',
-  '.mp3': 'audio/mpeg',
-  '.ogg': 'audio/ogg',
-  '.txt': 'text/plain; charset=utf-8',
+  '.png': 'image/png',
 };
 
-createServer((request, response) => {
-  const url = new URL(request.url ?? '/', 'http://localhost');
-  let pathname: string;
+function inside(path: string) {
+  const remainder = relative(directory, path);
+  return remainder !== '..' && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);
+}
+
+const server = createServer(async (request, response) => {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    response.writeHead(405, { Allow: 'GET, HEAD' }).end('Method not allowed');
+    return;
+  }
+  let pathname;
   try {
-    pathname = decodeURIComponent(url.pathname);
+    pathname = decodeURIComponent(new URL(request.url ?? '/', `http://${host}`).pathname);
+    if (pathname.includes('\\') || pathname.includes('\0')) throw new Error('Invalid path');
   } catch {
-    response.writeHead(400).end('bad request');
+    response.writeHead(400).end('Bad request');
     return;
   }
-  if (pathname.endsWith('/')) pathname += 'index.html';
-  const file = resolve(join(root, normalize(pathname)));
-  if (file !== root && !file.startsWith(root + sep)) {
-    response.writeHead(403).end('forbidden');
+  if (pathname === '/') {
+    response.writeHead(302, { Location: '/game/index.html' }).end();
     return;
   }
-  let size: number;
   try {
-    const stats = statSync(file);
-    if (!stats.isFile()) throw new Error('not a file');
-    size = stats.size;
+    const requested = resolve(directory, `.${pathname}`);
+    if (!inside(requested)) throw new Error('Outside server directory');
+    let path = await realpath(requested);
+    if (!inside(path)) throw new Error('Outside server directory');
+    let info = await stat(path);
+    if (info.isDirectory()) {
+      path = await realpath(resolve(path, 'index.html'));
+      if (!inside(path)) throw new Error('Outside server directory');
+      info = await stat(path);
+    }
+    if (!info.isFile()) throw new Error('Not a file');
+    response.writeHead(200, {
+      'Content-Type': types[extname(path).toLowerCase()] ?? 'application/octet-stream',
+      'Content-Length': info.size,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (request.method === 'HEAD') response.end();
+    else createReadStream(path).on('error', () => response.destroy()).pipe(response);
   } catch {
-    response.writeHead(404).end('not found');
-    return;
+    response.writeHead(404).end('File not found');
   }
-  response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
-  });
-  createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`game/ is on http://localhost:${port}`);
 });
+
+server.listen(port, host, () => console.log(`Ember Hollow is available at http://${host}:${port}/`));
